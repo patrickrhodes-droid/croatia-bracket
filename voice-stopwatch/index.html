@@ -76,7 +76,7 @@ const timeEl=$('time'), stateEl=$('state'), heardEl=$('heard'), errEl=$('err');
 let running=false, t0=0, elapsed=0, listening=false;
 let rec=null, ctx=null, analyser=null, buf=null, lastPoll=0;
 let floor=0.003, quietSince=0, lastLoud=-1e9, onsets=[], curLevel=0;
-let lastCmdAt=0, handled={};
+let lastCmdAt=-1e9, handled={}, sess=0, fired=new Set();
 const store={get(k,d){try{return JSON.parse(localStorage.getItem(k))??d}catch{return d}},set(k,v){try{localStorage.setItem(k,JSON.stringify(v))}catch{}}};
 let hist=store.get('vsw-hist',[]);
 $('sens').value=store.get('vsw-sens',5);
@@ -177,7 +177,8 @@ function startRec(){
   rec=new SR(); rec.lang='en-GB'; rec.continuous=true; rec.interimResults=true; rec.maxAlternatives=1;
   try{if('processLocally' in rec)rec.processLocally=localOK}catch{}
   handled={};
-  rec.onstart=()=>rs('started'+(rec.processLocally?' (on-device)':''));
+  rec.onstart=()=>{sess++;fired=new Set();rsStart()};
+  const rsStart=()=>rs('started'+(rec.processLocally?' (on-device)':''));
   rec.onaudiostart=()=>rs('hearing audio');
   rec.onsoundstart=()=>{if(!analyser){const t=performance.now();onsets.push(t);if(onsets.length>20)onsets.shift()}};
   rec.onspeechstart=()=>rs('speech detected');
@@ -186,15 +187,15 @@ function startRec(){
     for(let i=e.resultIndex;i<e.results.length;i++){
       const txt=e.results[i][0].transcript.toLowerCase();
       const cmds=[...txt.matchAll(CMD)].map(m=>m[1]);
-      const done=handled[i]||0;
       heardEl.textContent='Heard: “'+txt.trim()+'”';
-      for(let j=done;j<cmds.length;j++){
-        const c=cmds[j];
-        if(c.startsWith('start')&&!running&&now-lastCmdAt>600){doStart(now,'voice');lastCmdAt=now}
-        else if(c.startsWith('stop')&&running&&now-lastCmdAt>600){doStop(now,'voice');lastCmdAt=now}
-        else if(c==='reset'&&!running){doReset()}
-      }
-      handled[i]=Math.max(done,cmds.length);
+      if(!cmds.length)continue;
+      // act on the latest command word in this phrase, once per (session, phrase, word, occurrence)
+      const c=cmds[cmds.length-1], kind=c.startsWith('start')?'start':c.startsWith('stop')?'stop':'reset';
+      const key=sess+':'+i+':'+kind+'#'+cmds.filter(x=>x.startsWith(kind)).length;
+      if(fired.has(key))continue;
+      if(kind==='start'&&!running&&now-lastCmdAt>400){fired.add(key);doStart(now,'voice');lastCmdAt=now}
+      else if(kind==='stop'&&running&&now-lastCmdAt>400){fired.add(key);doStop(now,'voice');lastCmdAt=now}
+      else if(kind==='reset'&&!running){fired.add(key);doReset()}
     }
   };
   rec.onerror=e=>{

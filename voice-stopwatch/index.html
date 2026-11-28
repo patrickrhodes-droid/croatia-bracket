@@ -1,0 +1,227 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Voice Stopwatch</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Archivo:wdth,wght@112,800&family=Archivo:wght@400;600&display=swap" rel="stylesheet">
+<style>
+/* VOICE: trackside, precise, no fuss
+   IDEA: a race timing board
+   PICTURE: the giant digits themselves, with a live mic-level strip
+   COLOUR and TYPE: near-black, white digits, signal red when running; Archivo wide
+   LAYOUT: one column, digits on top, big tap button, details below */
+:root{--bg:#0d0d0d;--ink:#f4f4f4;--dim:#8a8a8a;--red:#e4002b;--line:#262626}
+*{box-sizing:border-box;min-width:0}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.5 Archivo,system-ui,sans-serif;overflow-x:clip;-webkit-tap-highlight-color:transparent}
+main{max-width:640px;margin:0 auto;padding:20px 16px 40px}
+h1{font-size:17px;font-weight:600;margin:0 0 8px;color:var(--dim)}
+#board{border-top:6px solid var(--ink);padding:18px 0 10px}
+body.run #board{border-color:var(--red)}
+#time{font-family:Archivo,sans-serif;font-stretch:112%;font-weight:800;font-variant-numeric:tabular-nums;font-size:clamp(56px,19vw,120px);line-height:1;letter-spacing:-.02em;white-space:nowrap}
+#time small{font-size:.45em;color:var(--dim)}
+#state{margin-top:10px;font-size:15px;color:var(--dim);min-height:24px}
+body.run #state{color:var(--red)}
+#meter{height:8px;background:var(--line);margin:14px 0 4px;position:relative;overflow:hidden}
+#lvl{position:absolute;inset:0 auto 0 0;width:0;background:var(--ink)}
+#thr{position:absolute;top:0;bottom:0;width:2px;background:var(--red)}
+#heard{font-size:14px;color:var(--dim);min-height:22px}
+.btns{display:grid;grid-template-columns:2fr 1fr;gap:10px;margin:18px 0}
+button{font:600 18px Archivo,sans-serif;min-height:64px;border:0;border-radius:6px;background:var(--ink);color:var(--bg);cursor:pointer}
+button.alt{background:var(--line);color:var(--ink)}
+button:focus-visible{outline:3px solid var(--red);outline-offset:2px}
+#enable{width:100%;background:var(--red);color:#fff;margin-top:14px}
+label{display:flex;justify-content:space-between;gap:12px;font-size:15px;margin:14px 0 4px}
+input[type=range]{width:100%;accent-color:var(--red);height:32px}
+.row{display:flex;justify-content:space-between;align-items:center;gap:12px;font-size:15px;padding:10px 0;border-bottom:1px solid var(--line)}
+input[type=checkbox]{width:24px;height:24px;accent-color:var(--red)}
+h2{font-size:15px;color:var(--dim);font-weight:600;margin:26px 0 4px}
+ol{list-style:none;padding:0;margin:0}
+ol li{display:flex;justify-content:space-between;padding:8px 0;border-bottom:1px solid var(--line);font-variant-numeric:tabular-nums}
+ol li span{color:var(--dim);font-size:14px}
+p.note{font-size:14px;color:var(--dim)}
+#err{color:var(--red);font-size:15px;min-height:0}
+</style>
+</head>
+<body>
+<main>
+<h1>Voice stopwatch — say “start” and “stop”</h1>
+<section id="board">
+  <div id="time">0:00<small>.00</small></div>
+  <div id="state">Microphone off</div>
+  <div id="meter"><div id="lvl"></div><div id="thr"></div></div>
+  <div id="heard"></div>
+</section>
+<div id="err"></div>
+<button id="enable">Turn on voice control</button>
+<div class="btns">
+  <button id="tap">Start</button>
+  <button id="reset" class="alt">Reset</button>
+</div>
+<label for="sens"><span>Voice-onset sensitivity</span><span id="sensv"></span></label>
+<input id="sens" type="range" min="2" max="12" step="0.5" value="5">
+<div class="row"><span>Back-date to when you started speaking</span><input id="bd" type="checkbox" checked></div>
+<div class="row"><span>Beep when a command is heard</span><input id="beep" type="checkbox" checked></div>
+<h2>Recent times</h2>
+<ol id="hist"></ol>
+<p class="note">Say just the word on its own. Also understands “reset”. The red line on the meter is the speech threshold: it should sit just above the bar when you're quiet. Keep the screen on and this tab in front.</p>
+</main>
+<script>
+{
+const $ = id => document.getElementById(id);
+const timeEl=$('time'), stateEl=$('state'), heardEl=$('heard'), errEl=$('err');
+let running=false, t0=0, elapsed=0, listening=false;
+let rec=null, ctx=null, analyser=null, buf=null, lastPoll=0;
+let floor=0.003, quietSince=0, lastLoud=-1e9, onsets=[], curLevel=0;
+let lastCmdAt=0, handled={};
+const store={get(k,d){try{return JSON.parse(localStorage.getItem(k))??d}catch{return d}},set(k,v){try{localStorage.setItem(k,JSON.stringify(v))}catch{}}};
+let hist=store.get('vsw-hist',[]);
+$('sens').value=store.get('vsw-sens',5);
+$('bd').checked=store.get('vsw-bd',true);
+$('beep').checked=store.get('vsw-beep',true);
+
+function fmt(ms){
+  ms=Math.max(0,ms);
+  const cs=Math.floor(ms/10)%100, s=Math.floor(ms/1000)%60, m=Math.floor(ms/60000), h=Math.floor(m/60);
+  const main=(h?h+':'+String(m%60).padStart(2,'0'):m)+':'+String(s).padStart(2,'0');
+  return [main,'.'+String(cs).padStart(2,'0')];
+}
+function show(ms){const [a,b]=fmt(ms);timeEl.firstChild.nodeValue=a;timeEl.lastChild.textContent=b}
+function renderHist(){
+  $('hist').innerHTML=hist.slice(0,10).map(h=>{const [a,b]=fmt(h.ms);return `<li><b>${a}${b}</b><span>${new Date(h.at).toLocaleTimeString([], {hour:'2-digit',minute:'2-digit'})}${h.bd?' · back-dated '+h.bd+' ms':''}</span></li>`}).join('')||'<li><span>None yet</span></li>';
+}
+function setUI(){
+  document.body.classList.toggle('run',running);
+  $('tap').textContent=running?'Stop':'Start';
+  stateEl.textContent=running?'Running — say “stop”':(listening?'Listening — say “start”':'Microphone off — buttons still work');
+}
+function beep(f){
+  if(!$('beep').checked||!ctx)return;
+  try{const o=ctx.createOscillator(),g=ctx.createGain();o.frequency.value=f;g.gain.setValueAtTime(.15,ctx.currentTime);g.gain.exponentialRampToValueAtTime(.001,ctx.currentTime+.12);o.connect(g).connect(ctx.destination);o.start();o.stop(ctx.currentTime+.13)}catch{}
+}
+// Find the moment the current utterance began (performance.now() ms), or null
+function onsetFor(detectedAt){
+  if(!$('bd').checked||!analyser)return null;
+  for(let i=onsets.length-1;i>=0;i--){const t=onsets[i];if(t<=detectedAt&&detectedAt-t<2000)return t}
+  return null;
+}
+function doStart(at,via){
+  if(running)return;
+  const on=via==='voice'?onsetFor(at):null;
+  t0=(on??at)-elapsed; running=true; lastBd=on?Math.round(at-on):0;
+  if(on!==null)heardEl.textContent+=`  → back-dated ${lastBd} ms`;
+  beep(880);setUI();
+}
+let lastBd=0;
+function doStop(at,via){
+  if(!running)return;
+  const on=via==='voice'?onsetFor(at):null;
+  const end=on??at; elapsed=end-t0; running=false; show(elapsed);
+  const bd=on!==null?Math.round(at-on):0;
+  if(on!==null)heardEl.textContent+=`  → back-dated ${bd} ms`;
+  hist.unshift({ms:elapsed,at:Date.now(),bd:(bd+lastBd)?Math.max(bd,lastBd):0});hist=hist.slice(0,30);store.set('vsw-hist',hist);renderHist();
+  beep(440);setUI();
+}
+function doReset(){if(running)return;elapsed=0;show(0);heardEl.textContent=''}
+$('tap').onclick=()=>{const now=performance.now();running?doStop(now,'tap'):doStart(now,'tap')};
+$('reset').onclick=doReset;
+$('sens').oninput=()=>{store.set('vsw-sens',+$('sens').value);$('sensv').textContent=$('sens').value+'×'};
+$('bd').onchange=()=>store.set('vsw-bd',$('bd').checked);
+$('beep').onchange=()=>store.set('vsw-beep',$('beep').checked);
+$('sensv').textContent=$('sens').value+'×';
+
+// --- voice-onset detector (raw mic audio) ---
+function pollAudio(now){
+  if(!analyser)return;
+  analyser.getFloatTimeDomainData(buf);
+  const sr=ctx.sampleRate, N=buf.length, C=128;
+  let fresh=Math.min(N,Math.ceil((now-(lastPoll||now-50))/1000*sr)); lastPoll=now;
+  fresh=Math.max(C,fresh-fresh%C);
+  const sens=+$('sens').value; let peak=0;
+  for(let s=N-fresh;s<N;s+=C){
+    let e=0;for(let k=s;k<s+C;k++)e+=buf[k]*buf[k];
+    const rms=Math.sqrt(e/C), t=now-(N-s)/sr*1000, thr=Math.max(floor*sens,0.006);
+    peak=Math.max(peak,rms);
+    if(rms>thr){
+      if(t-lastLoud>250){onsets.push(t);if(onsets.length>20)onsets.shift()}
+      lastLoud=t;
+    }else{floor=Math.max(0.0005,floor*0.995+rms*0.005)}
+  }
+  curLevel=curLevel*0.6+peak*0.4;
+  const scale=v=>Math.min(100,Math.sqrt(v/0.2)*100);
+  $('lvl').style.width=scale(curLevel)+'%';
+  $('thr').style.left=scale(Math.max(floor*sens,0.006))+'%';
+}
+
+// --- speech recognition ---
+const CMD=/\b(start|started|starts|stop|stopped|stops|reset)\b/g;
+function startRec(){
+  const SR=window.SpeechRecognition||window.webkitSpeechRecognition;
+  if(!SR){errEl.textContent='This browser has no speech recognition. Open the page in Chrome.';return false}
+  rec=new SR(); rec.lang='en-GB'; rec.continuous=true; rec.interimResults=true; rec.maxAlternatives=1;
+  try{if('processLocally' in rec)rec.processLocally=localOK}catch{}
+  handled={};
+  rec.onresult=e=>{
+    const now=performance.now();
+    for(let i=e.resultIndex;i<e.results.length;i++){
+      const txt=e.results[i][0].transcript.toLowerCase();
+      const cmds=[...txt.matchAll(CMD)].map(m=>m[1]);
+      const done=handled[i]||0;
+      heardEl.textContent='Heard: “'+txt.trim()+'”';
+      for(let j=done;j<cmds.length;j++){
+        const c=cmds[j];
+        if(c.startsWith('start')&&!running&&now-lastCmdAt>600){doStart(now,'voice');lastCmdAt=now}
+        else if(c.startsWith('stop')&&running&&now-lastCmdAt>600){doStop(now,'voice');lastCmdAt=now}
+        else if(c==='reset'&&!running){doReset()}
+      }
+      handled[i]=Math.max(done,cmds.length);
+    }
+  };
+  rec.onerror=e=>{
+    if(e.error==='not-allowed'||e.error==='service-not-allowed'){errEl.textContent='Microphone permission was refused. Allow it in Chrome’s site settings and reload.';listening=false;setUI()}
+    else if(e.error==='language-not-supported'&&localOK){localOK=false}
+  };
+  rec.onend=()=>{if(listening)setTimeout(()=>{try{rec.start()}catch{startRec()}},50)};
+  try{rec.start()}catch(err){errEl.textContent='Could not start recognition: '+err.message;return false}
+  return true;
+}
+let localOK=false;
+async function checkLocal(){
+  const SR=window.SpeechRecognition||window.webkitSpeechRecognition;
+  try{
+    if(SR&&SR.available){
+      const a=await SR.available({langs:['en-GB'],processLocally:true});
+      if(a==='available')localOK=true;
+      else if(a==='downloadable'&&SR.install){SR.install({langs:['en-GB'],processLocally:true}).catch(()=>{})}
+    }
+  }catch{}
+}
+$('enable').onclick=async()=>{
+  errEl.textContent='';
+  if(listening){listening=false;try{rec&&rec.abort()}catch{};$('enable').textContent='Turn on voice control';setUI();return}
+  try{
+    ctx=ctx||new (window.AudioContext||window.webkitAudioContext)();
+    await ctx.resume();
+    if(!analyser){
+      const stream=await navigator.mediaDevices.getUserMedia({audio:{autoGainControl:false,echoCancellation:true,noiseSuppression:true}});
+      const src=ctx.createMediaStreamSource(stream);
+      analyser=ctx.createAnalyser();analyser.fftSize=4096;buf=new Float32Array(analyser.fftSize);src.connect(analyser);
+    }
+  }catch(err){errEl.textContent='No raw mic access ('+(err.name||err)+'), so back-dating is off; voice commands may still work.'}
+  await checkLocal();
+  listening=startRec();
+  if(listening){$('enable').textContent='Turn off voice control';try{navigator.wakeLock&&navigator.wakeLock.request('screen').catch(()=>{})}catch{}}
+  setUI();
+};
+document.addEventListener('visibilitychange',()=>{if(!document.hidden&&listening){try{navigator.wakeLock&&navigator.wakeLock.request('screen').catch(()=>{})}catch{}}});
+function frame(now){
+  pollAudio(performance.now());
+  if(running)show(performance.now()-t0);
+  requestAnimationFrame(frame);
+}
+renderHist();setUI();requestAnimationFrame(frame);
+}
+</script>
+</body>
+</html>

@@ -52,6 +52,7 @@ p.note{font-size:14px;color:var(--dim)}
   <div id="state">Microphone off</div>
   <div id="meter"><div id="lvl"></div><div id="thr"></div></div>
   <div id="heard"></div>
+  <div id="rs" style="font-size:13px;color:var(--dim)">Recogniser: off</div>
 </section>
 <div id="err"></div>
 <button id="enable">Turn on voice control</button>
@@ -62,6 +63,7 @@ p.note{font-size:14px;color:var(--dim)}
 <label for="sens"><span>Voice-onset sensitivity</span><span id="sensv"></span></label>
 <input id="sens" type="range" min="2" max="12" step="0.5" value="5">
 <div class="row"><span>Back-date to when you started speaking</span><input id="bd" type="checkbox" checked></div>
+<div class="row"><span>Use level meter (turn off if words are never heard)</span><input id="meteron" type="checkbox" checked></div>
 <div class="row"><span>Beep when a command is heard</span><input id="beep" type="checkbox" checked></div>
 <h2>Recent times</h2>
 <ol id="hist"></ol>
@@ -80,6 +82,9 @@ let hist=store.get('vsw-hist',[]);
 $('sens').value=store.get('vsw-sens',5);
 $('bd').checked=store.get('vsw-bd',true);
 $('beep').checked=store.get('vsw-beep',true);
+$('meteron').checked=store.get('vsw-meter',true);
+let stream=null, lastResultAt=0, enabledAt=0, earlyOnsets=0, fellBack=false;
+const rs=t=>{$('rs').textContent='Recogniser: '+t};
 
 function fmt(ms){
   ms=Math.max(0,ms);
@@ -129,6 +134,13 @@ $('reset').onclick=doReset;
 $('sens').oninput=()=>{store.set('vsw-sens',+$('sens').value);$('sensv').textContent=$('sens').value+'×'};
 $('bd').onchange=()=>store.set('vsw-bd',$('bd').checked);
 $('beep').onchange=()=>store.set('vsw-beep',$('beep').checked);
+$('meteron').onchange=()=>{store.set('vsw-meter',$('meteron').checked);if(!$('meteron').checked)dropMeter('Level meter off')};
+function dropMeter(msg){
+  try{stream&&stream.getTracks().forEach(t=>t.stop())}catch{}
+  stream=null;analyser=null;$('lvl').style.width='0';
+  if(msg)errEl.textContent=msg;
+  if(listening){try{rec.abort()}catch{}}
+}
 $('sensv').textContent=$('sens').value+'×';
 
 // --- voice-onset detector (raw mic audio) ---
@@ -144,7 +156,10 @@ function pollAudio(now){
     const rms=Math.sqrt(e/C), t=now-(N-s)/sr*1000, thr=Math.max(floor*sens,0.006);
     peak=Math.max(peak,rms);
     if(rms>thr){
-      if(t-lastLoud>250){onsets.push(t);if(onsets.length>20)onsets.shift()}
+      if(t-lastLoud>250){onsets.push(t);if(onsets.length>20)onsets.shift();
+        if(listening&&!lastResultAt&&!fellBack){earlyOnsets++;
+          if(earlyOnsets>=3&&now-enabledAt>5000){fellBack=true;localOK=false;$('meteron').checked=false;store.set('vsw-meter',false);
+            dropMeter('Words weren\u2019t getting through while the level meter was on, so I switched it off. Commands work now, without back-dating.');return}}}
       lastLoud=t;
     }else{floor=Math.max(0.0005,floor*0.995+rms*0.005)}
   }
@@ -162,8 +177,12 @@ function startRec(){
   rec=new SR(); rec.lang='en-GB'; rec.continuous=true; rec.interimResults=true; rec.maxAlternatives=1;
   try{if('processLocally' in rec)rec.processLocally=localOK}catch{}
   handled={};
+  rec.onstart=()=>rs('started'+(rec.processLocally?' (on-device)':''));
+  rec.onaudiostart=()=>rs('hearing audio');
+  rec.onsoundstart=()=>{if(!analyser){const t=performance.now();onsets.push(t);if(onsets.length>20)onsets.shift()}};
+  rec.onspeechstart=()=>rs('speech detected');
   rec.onresult=e=>{
-    const now=performance.now();
+    const now=performance.now();lastResultAt=now;rs('getting words');
     for(let i=e.resultIndex;i<e.results.length;i++){
       const txt=e.results[i][0].transcript.toLowerCase();
       const cmds=[...txt.matchAll(CMD)].map(m=>m[1]);
@@ -181,8 +200,9 @@ function startRec(){
   rec.onerror=e=>{
     if(e.error==='not-allowed'||e.error==='service-not-allowed'){errEl.textContent='Microphone permission was refused. Allow it in Chrome’s site settings and reload.';listening=false;setUI()}
     else if(e.error==='language-not-supported'&&localOK){localOK=false}
+    if(e.error!=='no-speech'&&e.error!=='aborted')rs('error: '+e.error);
   };
-  rec.onend=()=>{if(listening)setTimeout(()=>{try{rec.start()}catch{startRec()}},50)};
+  rec.onend=()=>{if(!listening)rs('off');if(listening)setTimeout(()=>{try{rec.start()}catch{startRec()}},50)};
   try{rec.start()}catch(err){errEl.textContent='Could not start recognition: '+err.message;return false}
   return true;
 }
@@ -203,13 +223,14 @@ $('enable').onclick=async()=>{
   try{
     ctx=ctx||new (window.AudioContext||window.webkitAudioContext)();
     await ctx.resume();
-    if(!analyser){
-      const stream=await navigator.mediaDevices.getUserMedia({audio:{autoGainControl:false,echoCancellation:true,noiseSuppression:true}});
+    if(!analyser&&$('meteron').checked){
+      stream=await navigator.mediaDevices.getUserMedia({audio:{autoGainControl:false,echoCancellation:true,noiseSuppression:true}});
       const src=ctx.createMediaStreamSource(stream);
       analyser=ctx.createAnalyser();analyser.fftSize=4096;buf=new Float32Array(analyser.fftSize);src.connect(analyser);
     }
   }catch(err){errEl.textContent='No raw mic access ('+(err.name||err)+'), so back-dating is off; voice commands may still work.'}
   await checkLocal();
+  enabledAt=performance.now();earlyOnsets=0;
   listening=startRec();
   if(listening){$('enable').textContent='Turn off voice control';try{navigator.wakeLock&&navigator.wakeLock.request('screen').catch(()=>{})}catch{}}
   setUI();
